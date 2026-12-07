@@ -14,8 +14,9 @@ then each row gets its channel key and the iptv-org blocklist/NSFW joins, and NS
 channel id an nsfw row's URL holds (channels.py). A public row the DRM evidence names moves to the private pool: the two
 repos' monitor histories (each URL's latest probe class) and the private repo's `pool/drm.tsv`, a record this run extends
 and never rebuilds (seeded once from the pool's `reason drm` rows), so a moved row stays out after a later probe, a
-source that drops it or an nsfw verdict; deleting a line there is how a wrong move is undone. The record is written as
-soon as the union is known, before any fetch or refusal, so no exit can lose a move (Spec 60 D23). streams.tsv is the only public output (D16). Fetching iptv-org's
+source that drops it or an nsfw verdict; deleting a line removes a wrong move once no monitor history still classes that URL drm. The
+record is written as soon as the union is known, before any fetch and before every refusal after it, so no later exit can
+lose a move (Spec 60 D23). streams.tsv is the only public output (D16). Fetching iptv-org's
 API
 (streams, channels, blocklist) or a FAST index failing fails the run (exit 1); a research list failing is recorded in
 pulls.tsv. Before the public file is written every public row is checked for this machine's egress IP (egress.py); a hit
@@ -113,13 +114,37 @@ def drm_urls(path: Path, pool: Path) -> set[str]:
     return found
 
 
+def _seeded(pool: Path) -> set[str]:
+    """The private pool's rows whose `reason` is drm: what the record is seeded from (Spec 60 D23). Validated like the
+    record itself, so a damaged or mis-shaped pool refuses instead of seeding an empty record."""
+    if not pool.exists():
+        return set()
+    try:
+        lines = pool.read_text(encoding="utf-8").split("\n")
+    except (OSError, UnicodeError) as error:
+        raise Refused(f"refused: {pool} cannot be read ({type(error).__name__}); it seeds the DRM record") from error
+    header = lines[0].split("\t")
+    if not {"url", "reason"} <= set(header):
+        raise Refused(f"refused: {pool} is not the private pool (no url and reason columns)")
+    url_at, reason_at = header.index("url"), header.index("reason")
+    found: set[str] = set()
+    for line in filter(None, lines[1:]):
+        cells = line.split("\t")
+        if len(cells) != len(header):
+            raise Refused(f"refused: {pool} holds a malformed row ({len(cells)} cells, {len(header)} columns)")
+        if cells[reason_at] == DRM:
+            found.add(cells[url_at])
+    return found
+
+
 def recorded_drm(path: Path, pool: Path) -> set[str]:
     """The URLs an earlier run recorded as DRM evidence, from the private repo's pool/drm.tsv (Spec 60 D23). Unlike the
     pool, this file is never rebuilt from the sources, so a row stays recorded after a later probe class, a source that
-    drops it, or an nsfw or other private verdict. Deleting a line is how a wrong move is undone. A missing record is
-    seeded once from the pool's own `reason drm` rows, so a recreated repo reproduces it without a hand step."""
+    drops it, or an nsfw or other private verdict. A missing or header-only record is seeded from the pool's own
+    `reason drm` rows, so a recreated repo reproduces it without a hand step; deleting a line removes it once no monitor
+    history still classes that URL drm."""
     if not path.exists():
-        return ({row["url"] for row in read_tsv(pool) if row.get("reason") == DRM} if pool.exists() else set())
+        return _seeded(pool)
     try:
         lines = path.read_text(encoding="utf-8").split("\n")
     except (OSError, UnicodeError) as error:  # a damaged record must refuse, not read as empty
@@ -132,7 +157,7 @@ def recorded_drm(path: Path, pool: Path) -> set[str]:
         if "\t" in line:
             raise Refused(f"refused: {path} holds a malformed line")
         found.add(line)
-    return found
+    return found or _seeded(pool)  # a header-only record carries no information
 
 
 def move_drm(rows: Iterable[dict], drm: set[str]) -> int:

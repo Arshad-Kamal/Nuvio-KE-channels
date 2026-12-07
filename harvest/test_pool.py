@@ -1043,8 +1043,10 @@ class BuildPoolTest(unittest.TestCase):
         # Spec 60 D23: the record is written before any fetch, so a failed source cannot lose a move
         remote = self.remote()
         del remote[lists.FAST_INDEXES["roku"][0]]
-        code, written = self.run_main(remote, self.seeds())
+        drm = [("https://iptv.example/enc/index.mpd", "alive", "2026-12-07", "drm", "11111111")]
+        code, written = self.run_main(remote, self.seeds(), public_state=drm)
         self.assertEqual((code, sorted(written)), (1, ["drm.tsv"]))
+        self.assertIn("https://iptv.example/enc/index.mpd", self.rows(written, "drm.tsv"))
         code, written = self.run_main(self.remote(streams={"not": "a list"}), self.seeds())
         self.assertEqual((code, sorted(written)), (1, ["drm.tsv"]))
 
@@ -1141,6 +1143,19 @@ class BuildPoolTest(unittest.TestCase):
             path.write_text("url\nhttps://a.example/a.m3u8\n", encoding="utf-8")
             self.assertEqual(build_pool.recorded_drm(path, Path(d) / "none.tsv"), {"https://a.example/a.m3u8"})
 
+    def test_a_run_seeds_a_missing_record_from_the_private_pool(self):
+        # Spec 60 D23: the seed runs through main, so a recreated repo reproduces the record in a real run
+        with tempfile.TemporaryDirectory() as d:
+            pool = Path(d) / "priv" / "pool" / "private.tsv"
+            pool.parent.mkdir(parents=True)
+            values = dict.fromkeys(build_pool.POOL_COLUMNS, "-")
+            values.update(name="Enc", url="https://iptv.example/enc/index.mpd", reason="drm", seen_in="research")
+            pool.write_text("\t".join(build_pool.POOL_COLUMNS) + "\n"
+                            + "\t".join(values[c] for c in build_pool.POOL_COLUMNS) + "\n", encoding="utf-8")
+            code, written = self.run_main(self.remote(), self.seeds(), where=d)
+        self.assertEqual(code, 0)
+        self.assertIn("https://iptv.example/enc/index.mpd", self.rows(written, "drm.tsv"))
+
     def test_a_missing_record_is_seeded_from_the_pools_reason_rows(self):
         # Spec 60 D23: a recreated repo reproduces the record without a hand step, and only once: after that the file rules.
         with tempfile.TemporaryDirectory() as d:
@@ -1150,6 +1165,10 @@ class BuildPoolTest(unittest.TestCase):
             self.assertEqual(build_pool.recorded_drm(Path(d) / "drm.tsv", pool), {"https://a.example/drm.mpd"})
             (Path(d) / "drm.tsv").write_text("url\nhttps://a.example/kept.mpd\n", encoding="utf-8")
             self.assertEqual(build_pool.recorded_drm(Path(d) / "drm.tsv", pool), {"https://a.example/kept.mpd"})
+            bad = Path(d) / "bad-pool.tsv"
+            bad.write_text("name\turl\nA\thttps://a.example/a.m3u8\n", encoding="utf-8")  # no reason column
+            with self.assertRaises(build_pool.Refused):  # a damaged pool must not seed an empty record
+                build_pool.recorded_drm(Path(d) / "absent.tsv", bad)
 
     def test_a_fresh_repo_without_histories_bootstraps(self):
         # Spec 60 D23: no pool yet means nothing has ever been probed, so an empty history is the truth (a recreated repo).
