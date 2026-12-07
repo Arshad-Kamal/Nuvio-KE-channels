@@ -956,7 +956,7 @@ class BuildPoolTest(unittest.TestCase):
         remote = self.remote()
         remote[SOURCE] = body.encode()
         code, written = self.run_main(remote, self.seeds(research(SOURCE, reason="listed:bplaytv/")))
-        self.assertEqual((code, written), (1, {}))
+        self.assertEqual((code, sorted(written)), (1, ["drm.tsv"]))  # refused after the record's write
         self.assertEqual(self.buckets(self.seeds(research(SOURCE, bucket="public", reason="reviewed-host")), body)
                          ["https://iptv.example/live/x.m3u8"], "streams.tsv")
 
@@ -1039,11 +1039,14 @@ class BuildPoolTest(unittest.TestCase):
             self.assertEqual([(p[1], p[3].split(":")[0], p[4]) for p in pulls],
                              [(SOURCE, "carried", "3"), ("https://never.example/l.m3u", "error", "0")])
 
-    def test_a_failed_required_source_fails_before_writing(self):
+    def test_a_failed_required_source_writes_only_the_record(self):
+        # Spec 60 D23: the record is written before any fetch, so a failed source cannot lose a move
         remote = self.remote()
         del remote[lists.FAST_INDEXES["roku"][0]]
-        self.assertEqual(self.run_main(remote, self.seeds()), (1, {}))
-        self.assertEqual(self.run_main(self.remote(streams={"not": "a list"}), self.seeds()), (1, {}))
+        code, written = self.run_main(remote, self.seeds())
+        self.assertEqual((code, sorted(written)), (1, ["drm.tsv"]))
+        code, written = self.run_main(self.remote(streams={"not": "a list"}), self.seeds())
+        self.assertEqual((code, sorted(written)), (1, ["drm.tsv"]))
 
     def test_swapped_repos_and_a_private_dir_inside_the_public_checkout_are_refused(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1128,15 +1131,25 @@ class BuildPoolTest(unittest.TestCase):
             path.parent.mkdir()
             path.write_text("url\thttps://a.example/a.m3u8\n", encoding="utf-8")  # not a url header
             with self.assertRaises(build_pool.Refused):
-                build_pool.recorded_drm(path)
+                build_pool.recorded_drm(path, Path(d) / "none.tsv")
             path.write_bytes(b"")
             with self.assertRaises(build_pool.Refused):
-                build_pool.recorded_drm(path)
+                build_pool.recorded_drm(path, Path(d) / "none.tsv")
             path.write_text("url\nhttps://a.example/a\tb\n", encoding="utf-8")  # a tab: malformed
             with self.assertRaises(build_pool.Refused):
-                build_pool.recorded_drm(path)
+                build_pool.recorded_drm(path, Path(d) / "none.tsv")
             path.write_text("url\nhttps://a.example/a.m3u8\n", encoding="utf-8")
-            self.assertEqual(build_pool.recorded_drm(path), {"https://a.example/a.m3u8"})
+            self.assertEqual(build_pool.recorded_drm(path, Path(d) / "none.tsv"), {"https://a.example/a.m3u8"})
+
+    def test_a_missing_record_is_seeded_from_the_pools_reason_rows(self):
+        # Spec 60 D23: a recreated repo reproduces the record without a hand step, and only once: after that the file rules.
+        with tempfile.TemporaryDirectory() as d:
+            pool = Path(d) / "private.tsv"
+            pool.write_text("url\treason\nhttps://a.example/drm.mpd\tdrm\nhttps://a.example/host.mpd\tunreviewed-host\n",
+                            encoding="utf-8")
+            self.assertEqual(build_pool.recorded_drm(Path(d) / "drm.tsv", pool), {"https://a.example/drm.mpd"})
+            (Path(d) / "drm.tsv").write_text("url\nhttps://a.example/kept.mpd\n", encoding="utf-8")
+            self.assertEqual(build_pool.recorded_drm(Path(d) / "drm.tsv", pool), {"https://a.example/kept.mpd"})
 
     def test_a_fresh_repo_without_histories_bootstraps(self):
         # Spec 60 D23: no pool yet means nothing has ever been probed, so an empty history is the truth (a recreated repo).
@@ -1166,32 +1179,31 @@ class BuildPoolTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             pool = Path(d) / "pool" / "streams.tsv"
             path = Path(d) / build_pool.STATE_FILE
-            self.assertEqual(build_pool.drm_urls(path, pool, backstop=False), set())  # no pool yet: the bootstrap
+            self.assertEqual(build_pool.drm_urls(path, pool), set())  # no pool yet: the bootstrap
             pool.parent.mkdir()
             pool.write_text("url\n", encoding="utf-8")
-            self.assertEqual(build_pool.drm_urls(path, pool, backstop=True), set())  # the record stands in
             with self.assertRaises(build_pool.Refused) as caught:
-                build_pool.drm_urls(path, pool, backstop=False)
+                build_pool.drm_urls(path, pool)
             self.assertIn("monitor/state.tsv", str(caught.exception))
             self.assertIn("Spec 60 D23", str(caught.exception))
             path.parent.mkdir()
             path.write_bytes(b"url\tstate\n\xff\xfe\n")  # not UTF-8
             with self.assertRaises(build_pool.Refused):
-                build_pool.drm_urls(path, pool, backstop=False)
+                build_pool.drm_urls(path, pool)
             path.write_text("url\tstate\nhttps://a.example/a.m3u8\talive\n", encoding="utf-8")
             with self.assertRaises(build_pool.Refused):  # no class column
-                build_pool.drm_urls(path, pool, backstop=False)
+                build_pool.drm_urls(path, pool)
             path.write_text("url\tstate\tsince\tclass\tslots\nhttps://a.example/a.m3u8\talive\t2026-12-07\tdrm\n",
                             encoding="utf-8")
             with self.assertRaises(build_pool.Refused):  # a malformed row
-                build_pool.drm_urls(path, pool, backstop=False)
+                build_pool.drm_urls(path, pool)
             path.write_text("url\tstate\tsince\tclass\tslots\nhttps://a.example/a.m3u8\talive\t2026-12-07\tDRM\t1111\n",
                             encoding="utf-8")
             with self.assertRaises(build_pool.Refused):  # a class outside the monitor's vocabulary
-                build_pool.drm_urls(path, pool, backstop=False)
+                build_pool.drm_urls(path, pool)
             path.write_text("url\tstate\tsince\tclass\tslots\nhttps://a.example/a.m3u8\talive\t2026-12-07\tdrm\t1111\n",
                             encoding="utf-8")
-            self.assertEqual(build_pool.drm_urls(path, pool, backstop=False), {"https://a.example/a.m3u8"})
+            self.assertEqual(build_pool.drm_urls(path, pool), {"https://a.example/a.m3u8"})
 
 
 class ListedUncoveredTest(unittest.TestCase):
