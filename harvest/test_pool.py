@@ -609,12 +609,17 @@ class PathTokenTest(unittest.TestCase):
                             ("aws.sessionId", True), ("x-amz-signature", True), ("ads.apikey", True), ("tokens.x", False)):
             self.assertEqual(rules.token_shaped(f"https://cdn.example.org/a.m3u8?{key}=1"), minted, key)
 
-    def test_drm_named_in_the_path_is_drm_unless_iptv_org_lists_the_url(self):
+    def test_drm_named_in_the_path_is_drm_even_when_iptv_org_lists_the_url(self):
+        # Spec 60 D23 drops D16's exact-iptv-org exemption: 10 listed rows (6 alive) were public on 2026-12-07. The
+        # path is still judged on stream rows only, and only as a whole word ("licencia", "nondrm" stay public).
         for url in ("https://cdn.example.org/LA7D/DRM/HLS/Live.m3u8", "https://cdn.example.org/m6/cmaf_cenc00/d.mpd",
                     "https://cdn.example.org/hisi_axn/playlist_cbcs.mpd"):
             self.assertEqual(verdict(copy(url), ALLOW), rules.Verdict("private", "drm"), url)
         listed = Allowlist(["https://cdn.example.org/drm/smil:tv.smil/index.m3u8"], parse_reviewed(""), vouches)
-        self.assertEqual(verdict(copy("https://cdn.example.org/drm/smil:tv.smil/index.m3u8"), listed).bucket, "public")
+        self.assertEqual(verdict(copy("https://cdn.example.org/drm/smil:tv.smil/index.m3u8"), listed),
+                         rules.Verdict("private", "drm"))
+        self.assertEqual(verdict(copy("https://cdn.example.org/drm/smil:tv.smil/index.m3u8", kind="list-endpoint"),
+                                 listed), rules.Verdict("public", "iptv-org-url"))  # a list's path describes contents
         for url in ("https://cdn.example.org/live_drm/index.mpd", "https://cdn.example.org/drm1/index.mpd"):
             self.assertEqual(verdict(copy(url), ALLOW), rules.Verdict("private", "drm"), url)
         for url in ("https://cdn.example.org/live/licencia.m3u8", "https://cdn.example.org/nondrm/a.m3u8"):

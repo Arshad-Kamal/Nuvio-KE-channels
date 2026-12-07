@@ -101,8 +101,8 @@ ADULT_WORD = re.compile(r"\badult\b(?!\s*swim)", re.IGNORECASE)  # free-text gro
 DRM_SCHEMES = r"widevine|clearkey|playready|fairplay"
 DRM = re.compile(DRM_SCHEMES + r"|sample-aes|\bcenc\b|license_url|kodiprop|\bdrm\b", re.IGNORECASE)
 # DRM named in a stream URL's path (/LA7D/DRM/HLS/, live_drm, cmaf_cenc00, playlist_cbcs.mpd): an encryption scheme
-# there is a variant name; "_" and digits are separators in a path. Judged on URLs iptv-org does not list verbatim
-# (D16): iptv-org vets its own.
+# there is a variant name; "_" and digits are separators in a path. Judged on every stream URL, iptv-org's own listed
+# ones included (D23 drops D16's exemption: 10 such rows were public on 2026-12-07).
 DRM_PATH = re.compile(DRM_SCHEMES + r"|(?<![a-z])(?:drm|cenc|cbcs)(?![a-z])", re.IGNORECASE)
 # Negated mentions ("non-DRM variant", "DRM-free") are removed before DRM is searched, so a note that says
 # both "FairPlay DRM" and "non-DRM qxa returns 403" still counts as DRM. A negated "DRM-free" ("not", "isn't",
@@ -364,7 +364,7 @@ def private_faults(row: Mapping[str, str], listed_by_iptv_org: bool) -> Iterator
     parts = _urlsplit_or_none(url)
     if stream and (DRM.search(row["format"]) or DRM.search(NOT_DRM.sub("", row["name"]))
                    or DRM.search(NOT_DRM.sub("", row["notes"]))
-                   or (not listed_by_iptv_org and DRM_PATH.search(parts.path if parts else url))):
+                   or DRM_PATH.search(parts.path if parts else url)):
         yield Verdict("private", "drm")
     if not listed_by_iptv_org and (token_shaped(url) or (stream and MINTED_NOTES.search(row["notes"]))):
         yield Verdict("private", "minted")
