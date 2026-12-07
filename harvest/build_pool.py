@@ -11,18 +11,21 @@ says "carried"; Spec 71 M1.1: the rows and their monitor history survive the lis
 rules.verdict (a row of a list the research put in nsfw, or private as a listed pirate list, and a research stream row
 citing such a list, also carries that list's verdict: lists.list_taints), copies are merged by exact URL (rules.merge),
 then each row gets its channel key and the iptv-org blocklist/NSFW joins, and NSFW spreads to every URL holding a FAST
-channel id an nsfw row's URL holds (channels.py). A public row either repo's monitor history classes drm moves to the
-private pool: the public history names the rows this run must move, the private one keeps them out once the private
-monitor has probed them (Spec 60 D23; a missing private history refuses the run). streams.tsv is the only public output
-(D16). Fetching iptv-org's API
+channel id an nsfw row's URL holds (channels.py). A public row the DRM evidence names moves to the private pool: the two
+repos' monitor histories (each URL's latest probe class) and the private repo's `pool/drm.tsv`, a record this run extends
+and never rebuilds, so a moved row stays out after a later probe, a source that drops it or an nsfw verdict; deleting a
+line there is how a wrong move is undone (Spec 60 D23). streams.tsv is the only public output (D16). Fetching iptv-org's
+API
 (streams, channels, blocklist) or a FAST index failing fails the run (exit 1); a research list failing is recorded in
-pulls.tsv. Before anything is written every public row is checked for this machine's egress IP (egress.py); a hit or a
-failed lookup fails the run and nothing is written. A private repo that is the public checkout (swapped arguments) is
-refused (extract_research.private_repo). Outputs (plain TSV, values verbatim):
+pulls.tsv. Before the public file is written every public row is checked for this machine's egress IP (egress.py); a hit
+or a failed lookup fails the run before that write, so the private outputs (the record among them) stand. A private repo
+that is the public checkout (swapped arguments) is refused (extract_research.private_repo). Outputs (plain TSV, values
+verbatim):
   <public>/pool/streams.tsv     public candidate streams (extract_research.OUT_COLUMNS + channel)
   <private>/pool/private.tsv    private rows with their reason
   <private>/pool/nsfw.tsv       NSFW rows
   <private>/pool/pulls.tsv      every research list endpoint: what was fetched, its class and status, rows read
+  <private>/pool/drm.tsv        the DRM record: one URL per line, grown by every run, never rebuilt (Spec 60 D23)
 seen_in names origins: iptv-org, fast:<service>, research, lists:<number of list files>.
 """
 import argparse
@@ -64,7 +67,8 @@ class Previous:
 
 def pool_files(public: Path, private: Path) -> dict[str, Path]:
     return {"public": public / "pool" / "streams.tsv", "private": private / "pool" / "private.tsv",
-            "nsfw": private / "pool" / "nsfw.tsv", "pulls": private / "pool" / "pulls.tsv"}
+            "nsfw": private / "pool" / "nsfw.tsv", "pulls": private / "pool" / "pulls.tsv",
+            "drm": private / "pool" / "drm.tsv"}
 
 
 def read_tsv(path: Path) -> list[dict[str, str]]:
@@ -74,17 +78,18 @@ def read_tsv(path: Path) -> list[dict[str, str]]:
     return [dict(zip(header, line.split("\t"))) for line in lines[1:] if line]
 
 
-def drm_urls(path: Path, pool: Path) -> set[str]:
+def drm_urls(path: Path, pool: Path, backstop: bool) -> set[str]:
     """The URLs a repo's monitor history classes drm (Spec 60 D23). The harvest reads both repos' histories: the public
-    one names the rows this run must move, the private one keeps them out after the public history forgets them. A repo
-    that has a pool but no history is half-cloned or broken and refuses the run (its absence would silently re-publish
-    every row it names); a repo with no pool yet has never been probed, so its empty history is the truth (first build)."""
+    one names the rows this run must move, the private one catches a row the private monitor classed drm. A history is
+    required whenever its repo has a pool and nothing else holds the moves (`backstop`: the DRM record exists), since its
+    absence would silently re-publish every row it names; a repo with no pool yet has never been probed, so its empty
+    history is the truth (first build)."""
     if not path.exists():
-        if not pool.exists():
+        if not pool.exists() or backstop:
             return set()
-        raise Refused(f"refused: {path} is missing while {pool} exists; the harvest reads the monitor's class column so "
-                      "a row it classes drm cannot return to the public pool (Spec 60 D23). Pull the clone, or let its "
-                      "monitor run once.")
+        raise Refused(f"refused: {path} is missing while {pool} exists and no DRM record does; the harvest reads the "
+                      "monitor's class column so a row it classes drm cannot return to the public pool (Spec 60 D23). "
+                      "Pull the clone, or let its monitor run once.")
     try:
         lines = path.read_text(encoding="utf-8").split("\n")
     except (OSError, UnicodeError) as error:  # unreadable, or not UTF-8: fail closed with the same message
@@ -107,15 +112,25 @@ def drm_urls(path: Path, pool: Path) -> set[str]:
     return found
 
 
-def recorded_drm(private: Path) -> set[str]:
-    """The URLs the last harvest wrote to the private pool with reason drm (Spec 60 D23). This is the durable record: the
-    monitor's class is only its latest probe (a later timeout, refusal or `ok` replaces it) and the public history drops a
-    URL once it leaves the public pool, so the private pool is where a move is kept. The run rewrites the file, so the
-    read costs nothing extra."""
-    path = pool_files(private, private)["private"]
+def recorded_drm(path: Path) -> set[str]:
+    """The URLs an earlier run recorded as DRM evidence, from the private repo's pool/drm.tsv (Spec 60 D23). Unlike the
+    pool, this file is never rebuilt from the sources, so a row stays recorded after a later probe class, a source that
+    drops it, or an nsfw or other private verdict. Deleting a line is how a wrong move is undone."""
     if not path.exists():
         return set()
-    return {row["url"] for row in read_tsv(path) if row.get("reason") == DRM}
+    try:
+        lines = path.read_text(encoding="utf-8").split("\n")
+    except (OSError, UnicodeError) as error:  # a damaged record must refuse, not read as empty
+        raise Refused(f"refused: {path} cannot be read ({type(error).__name__}); it is the DRM record (Spec 60 D23)") \
+            from error
+    if lines[0] != "url":
+        raise Refused(f"refused: {path} is not the DRM record (its first line is not a url header)")
+    found: set[str] = set()
+    for line in filter(None, lines[1:]):
+        if "\t" in line:
+            raise Refused(f"refused: {path} holds a malformed line")
+        found.add(line)
+    return found
 
 
 def move_drm(rows: Iterable[dict], drm: set[str]) -> int:
@@ -253,10 +268,12 @@ def main() -> int:
     parser.add_argument("public", type=Path)
     parser.add_argument("private", type=private_repo)
     args = parser.parse_args()
+    files = pool_files(args.public, args.private)
     try:
-        drm = (drm_urls(args.private / STATE_FILE, pool_files(args.public, args.private)["private"])
-               | drm_urls(args.public / STATE_FILE, pool_files(args.public, args.private)["public"])
-               | recorded_drm(args.private))  # before any fetch: no run without a history
+        record = recorded_drm(files["drm"])
+        drm = (record  # before any fetch: no run without the record and the histories it leans on
+               | drm_urls(args.private / STATE_FILE, files["private"], backstop=bool(record))
+               | drm_urls(args.public / STATE_FILE, files["public"], backstop=bool(record)))
     except Refused as error:
         print(error, file=sys.stderr)
         return 1
@@ -306,12 +323,14 @@ def main() -> int:
         return [row for row in kept.values() if row["_bucket"] == name]
 
     public = pick("public")
-    if not egress.publish_gate(public, POOL_COLUMNS):
-        return 1
     files = pool_files(args.public, args.private)
     outputs = {files["public"]: tsv(public, POOL_COLUMNS), files["private"]: tsv(pick("private"), POOL_COLUMNS),
-               files["nsfw"]: tsv(pick("nsfw"), POOL_COLUMNS), files["pulls"]: tsv(pulls, PULL_COLUMNS)}
-    write_all(outputs)
+               files["nsfw"]: tsv(pick("nsfw"), POOL_COLUMNS), files["pulls"]: tsv(pulls, PULL_COLUMNS),
+               files["drm"]: tsv([{"url": url} for url in sorted(drm)], ["url"])}
+    write_all({path: text for path, text in outputs.items() if path != files["public"]})  # the record stands either way
+    if not egress.publish_gate(public, POOL_COLUMNS):
+        return 1
+    write_all({files["public"]: outputs[files["public"]]})
     report(kept, pulls, fast, spread, moved)
     return 0
 

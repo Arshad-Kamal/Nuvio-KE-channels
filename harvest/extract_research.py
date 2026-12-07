@@ -21,6 +21,7 @@ verbatim):
 """
 import argparse
 import collections
+import os
 import re
 import sys
 from pathlib import Path
@@ -47,11 +48,14 @@ def seed_path(private: Path, bucket: str) -> Path:
 
 def private_repo(text: str) -> Path:
     """The private repo argument; the public checkout (it holds harvest/) and any directory inside it are refused:
-    private rows written there would be one commit from publication (swapped or old-style arguments)."""
+    private rows written there would be one commit from publication (swapped or old-style arguments). A path that is not
+    a directory is refused too: the run reads its monitor history and writes its pool and DRM record there (Spec 60 D23)."""
     path = Path(text)
     resolved = path.resolve()
     if any((d / "harvest").is_dir() for d in (resolved, *resolved.parents)):
         raise argparse.ArgumentTypeError(f"{path} is in a checkout holding harvest/: the public repo, not the private one")
+    if not path.is_dir():
+        raise argparse.ArgumentTypeError(f"{path} is not a directory: pull the private clone first (Spec 60 D23)")
     return path
 
 
@@ -100,11 +104,14 @@ def tsv(rows: list[dict], columns: list[str] | None = None) -> str:
 
 
 def write_all(outputs: dict[Path, str]) -> None:
-    """Writes every output only after all of them encode (an unencodable string fails before the first write)."""
+    """Writes every output only after all of them encode (an unencodable string fails before the first write), each
+    through a temporary file and a rename, so an interrupted run leaves the previous file whole."""
     encoded = {path: text.encode("utf-8") for path, text in outputs.items()}
     for path, data in encoded.items():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
 
 
 def main() -> int:

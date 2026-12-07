@@ -456,10 +456,10 @@ class MainTest(unittest.TestCase):
             (run / "01-lane.md").write_text("# r\n\n```tsv\n" + tsv_block + "```\n", encoding="utf-8")
             streams = Path(d) / "streams.json"
             streams.write_text(json.dumps([{"url": u} for u in listed]), encoding="utf-8")
+            (Path(d) / "priv").mkdir()
             repos = [str(Path(d) / "priv")]
             if old_style:
                 (Path(d) / "pub" / "harvest").mkdir(parents=True)
-                (Path(d) / "priv").mkdir()
                 repos = [str(Path(d) / "pub"), str(Path(d) / "priv")]
             argv = ["x", "--streams", str(streams), *repos, str(run)]
             with mock.patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):

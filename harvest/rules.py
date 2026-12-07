@@ -105,10 +105,10 @@ DRM = re.compile(DRM_SCHEMES + r"|sample-aes|\bcenc\b|license_url|kodiprop|\bdrm
 # ones included (D23 drops D16's exemption: 10 such rows were public on 2026-12-07), on the percent-decoded path
 # (token_shaped's idiom), and never on the host: 14 rows on vtvgolive-sctvdrm.vtvdigital.vn are monitor-classed ok, so a
 # host token is a platform name, not evidence. The whole-word arm keeps the negated spellings public (nondrm, ndrm,
-# srktvhlswodrm); the case-sensitive arm catches a marker glued into a compound variant name (DASHDRM1, HLSDRM), which
-# the letter boundary missed, while staying out of base64 segments (a mixed-case "DRm" is not DRM).
-DRM_PATH = re.compile(DRM_SCHEMES + r"|(?<![a-z])(?:drm|cenc|cbcs)(?![a-z])|(?-i:(?<=[A-Z])DRM(?![A-Za-z]))",
-                      re.IGNORECASE)
+# srktvhlswodrm); the case-sensitive arm catches a marker glued into a compound variant name (DASHDRM1, HLSDRM, LiveDRM)
+# that the letter boundary missed. Being case-sensitive it misses a mixed-case base64 segment's "DRm"; an uppercase DRM
+# run ending a base64 segment would match, and none does today (the one row the arm adds is Live_DASHDRM1).
+DRM_PATH = re.compile(DRM_SCHEMES + r"|(?<![a-z])(?:drm|cenc|cbcs)(?![a-z])|(?-i:DRM(?![A-Za-z]))", re.IGNORECASE)
 # Negated mentions ("non-DRM variant", "DRM-free") are removed before DRM is searched, so a note that says
 # both "FairPlay DRM" and "non-DRM qxa returns 403" still counts as DRM. A negated "DRM-free" ("not", "isn't",
 # "no longer", "never") is not a negation.
