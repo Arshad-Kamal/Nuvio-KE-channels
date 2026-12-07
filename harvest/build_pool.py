@@ -11,7 +11,10 @@ says "carried"; Spec 71 M1.1: the rows and their monitor history survive the lis
 rules.verdict (a row of a list the research put in nsfw, or private as a listed pirate list, and a research stream row
 citing such a list, also carries that list's verdict: lists.list_taints), copies are merged by exact URL (rules.merge),
 then each row gets its channel key and the iptv-org blocklist/NSFW joins, and NSFW spreads to every URL holding a FAST
-channel id an nsfw row's URL holds (channels.py). streams.tsv is the only public output (D16). Fetching iptv-org's API
+channel id an nsfw row's URL holds (channels.py). A public row either repo's monitor history classes drm moves to the
+private pool: the public history names the rows this run must move, the private one keeps them out once the private
+monitor has probed them (Spec 60 D23; a missing private history refuses the run). streams.tsv is the only public output
+(D16). Fetching iptv-org's API
 (streams, channels, blocklist) or a FAST index failing fails the run (exit 1); a research list failing is recorded in
 pulls.tsv. Before anything is written every public row is checked for this machine's egress IP (egress.py); a hit or a
 failed lookup fails the run and nothing is written. A private repo that is the public checkout (swapped arguments) is
@@ -27,6 +30,7 @@ import collections
 import concurrent.futures
 import json
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,6 +46,12 @@ PULL_COLUMNS = ["url", "fetched", "class", "status", "rows"]
 IPTV_ORG_JOINS = ("channels.json", "blocklist.json")
 FETCH_WORKERS = 8
 FAILED = "error"  # a pulls.tsv status prefix: the list could not be fetched
+STATE_FILE = Path("monitor") / "state.tsv"  # the monitor's per-URL history, in each repo
+DRM = "drm"  # the monitor's class for a stream whose manifest names an encryption scheme (Spec 71 M1.2)
+
+
+class Refused(Exception):
+    """A run the harvest must not make; main prints the message (it starts with "refused:") and exits 1."""
 
 
 @dataclass
@@ -62,6 +72,42 @@ def read_tsv(path: Path) -> list[dict[str, str]]:
     lines = path.read_text(encoding="utf-8").split("\n")
     header = lines[0].split("\t")
     return [dict(zip(header, line.split("\t"))) for line in lines[1:] if line]
+
+
+def drm_urls(path: Path, required: bool) -> set[str]:
+    """The URLs a repo's monitor history classes drm (Spec 60 D23). The harvest reads both repos' histories: the public
+    one names the rows this run must move, the private one keeps them out once the private monitor has probed them.
+    `required` refuses the run when the file is absent: the private clone is a separate checkout, and its absence would
+    silently re-publish every row it names."""
+    if not path.exists():
+        if not required:
+            return set()
+        raise Refused(f"refused: {path} is missing; the harvest reads the private monitor's class column so a row it "
+                      "classes drm cannot return to the public pool (Spec 60 D23). Pull the private clone and rerun.")
+    lines = path.read_text(encoding="utf-8").split("\n")
+    header = lines[0].split("\t")
+    if not {"url", "class"} <= set(header):
+        raise Refused(f"refused: {path} is not the monitor's state file (no url and class columns)")
+    url_at, class_at = header.index("url"), header.index("class")
+    found: set[str] = set()
+    for line in filter(None, lines[1:]):
+        cells = line.split("\t")
+        if len(cells) != len(header):
+            raise Refused(f"refused: {path} holds a malformed row ({len(cells)} cells, {len(header)} columns)")
+        if cells[class_at] == DRM:
+            found.add(cells[url_at])
+    return found
+
+
+def move_drm(rows: Iterable[dict], drm: set[str]) -> int:
+    """Moves every public row the private monitor history classes drm into the private pool, reason drm (Spec 60 D23);
+    returns how many moved. A row already private keeps its own reason, an nsfw row stays nsfw."""
+    moved = 0
+    for row in rows:
+        if row["_bucket"] == "public" and row["url"] in drm:
+            row["_bucket"], row["reason"] = "private", DRM
+            moved += 1
+    return moved
 
 
 def fetch_required() -> dict[str, bytes]:
@@ -189,6 +235,12 @@ def main() -> int:
     parser.add_argument("private", type=private_repo)
     args = parser.parse_args()
     try:
+        drm = (drm_urls(args.private / STATE_FILE, required=True)
+               | drm_urls(args.public / STATE_FILE, required=False))  # before any fetch: no run without a history
+    except Refused as error:
+        print(error, file=sys.stderr)
+        return 1
+    try:
         required = fetch_required()
         streams = json.loads(required[lists.IPTV_ORG_STREAMS])
         joins = [json.loads(required[lists.IPTV_ORG_API + name]) for name in IPTV_ORG_JOINS]
@@ -228,6 +280,7 @@ def main() -> int:
         joined.apply(row, row["_tvg_ids"], row["_names"])
         row["seen_in"] = seen_in(row["seen_in"])
     spread = spread_nsfw(kept.values())
+    moved = move_drm(kept.values(), drm)
 
     def pick(name: str) -> list[dict]:
         return [row for row in kept.values() if row["_bucket"] == name]
@@ -239,18 +292,20 @@ def main() -> int:
     outputs = {files["public"]: tsv(public, POOL_COLUMNS), files["private"]: tsv(pick("private"), POOL_COLUMNS),
                files["nsfw"]: tsv(pick("nsfw"), POOL_COLUMNS), files["pulls"]: tsv(pulls, PULL_COLUMNS)}
     write_all(outputs)
-    report(kept, pulls, fast, spread)
+    report(kept, pulls, fast, spread, moved)
     return 0
 
 
-def report(kept: dict[str, dict], pulls: list[dict], fast: dict[str, list], spread: tuple[int, int]) -> None:
+def report(kept: dict[str, dict], pulls: list[dict], fast: dict[str, list], spread: tuple[int, int],
+           moved: int) -> None:
     buckets = collections.Counter(row["_bucket"] for row in kept.values())
     reasons = collections.Counter((row["_bucket"], row["reason"].split(":")[0]) for row in kept.values())
     statuses = collections.Counter(p["status"].split(":")[0] if not p["class"].startswith("skip") else p["class"]
                                    for p in pulls)
     print(f"unique URLs {len(kept)}: public {buckets['public']}, private {buckets['private']}, nsfw {buckets['nsfw']}; "
           f"FAST rows {', '.join(f'{s} {len(r)}' for s, r in fast.items())}; channel keys "
-          f"{sum(1 for r in kept.values() if r['channel'])}; NSFW spread: {spread[0]} FAST ids, {spread[1]} rows moved")
+          f"{sum(1 for r in kept.values() if r['channel'])}; NSFW spread: {spread[0]} FAST ids, {spread[1]} rows moved; "
+          f"DRM rows moved {moved}")
     print(f"research list endpoints {len(pulls)}: " + ", ".join(f"{k} {n}" for k, n in sorted(statuses.items())))
     for (name, reason), count in sorted(reasons.items()):
         print(f"  {name} {reason or '-'}: {count}")
