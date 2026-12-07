@@ -624,6 +624,81 @@ class ScopeTest(unittest.TestCase):
         self.assertIsNone(relay.service)
 
 
+class PackTest(unittest.TestCase):
+    """Item 60/S2a: monitor/pack.json's figures (Spec 73 D9)."""
+
+    def row(self, url, **cells):
+        return monitor.scoped({**{c: "-" for c in build_pool.POOL_COLUMNS}, "url": url, "reason": "iptv-org-url",
+                               "seen_in": "iptv-org", "kind": "stream", "source_page": "https://iptv-org.github.io/",
+                               **cells})
+
+    def rec(self, state, cls="ok"):
+        return monitor.Record(state, date(2026, 12, 7), cls, "11111111")
+
+    def test_the_name_key_mirrors_the_app(self):
+        self.assertEqual(monitor.pack_name("Al Jazeera English HD"), "aljazeeraenglish")
+        self.assertEqual(monitor.pack_name("CNN (US) 4K"), "cnn")
+        self.assertEqual(monitor.pack_name("A & B + C"), "aandbplusc")
+        self.assertEqual(monitor.pack_name("[x] Sky News"), "skynews")
+        self.assertEqual(monitor.pack_name("HD"), "")
+
+    def test_the_channel_key_is_the_apps(self):
+        self.assertEqual(monitor.pack_key(self.row("http://a.test/1", channel="CNN.us@East")), "pack#ch:cnn.us@east")
+        self.assertEqual(monitor.pack_key(self.row("http://a.test/2", name="BBC One HD", country="UK")),
+                         "pack#nc:bbcone|gb")
+        self.assertIsNone(monitor.pack_key(self.row("http://a.test/3", name="()", country="US")))  # no key at all
+        self.assertEqual(monitor.pack_country("UK"), "gb")
+        self.assertEqual(monitor.pack_country("-"), "")
+        self.assertEqual(monitor.pack_country("USA"), "")
+
+    def test_the_figures_keep_alive_suspect_blocked_without_drm(self):
+        rows = {url: self.row(url, channel=channel, country=country) for url, channel, country in
+                [("http://a.test/1", "CNN.us", "US"), ("http://a.test/2", "CNN.us", "US"),  # one channel, one country
+                 ("http://a.test/3", "", "UK"), ("http://a.test/4", "BBC.uk", "UK"),
+                 ("http://a.test/5", "DRM.us", "US"), ("http://a.test/6", "Gone.us", "US")]}
+        state = {"http://a.test/1": self.rec("alive"), "http://a.test/2": self.rec("suspect"),
+                 "http://a.test/3": self.rec("blocked"), "http://a.test/4": self.rec("down"),
+                 "http://a.test/5": self.rec("alive", "drm"), "http://a.test/6": self.rec("gone")}
+        # /3 has no channel cell and no name: no key, so it adds a country but no channel
+        self.assertEqual(monitor.pack_figures(rows, state), {"version": 1, "channels": 1, "countries": 2})
+        self.assertEqual(monitor.pack_figures({}, {}), {"version": 1, "channels": 0, "countries": 0})
+
+    def test_bytes_are_the_gzip_size_of_both_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            first, second = Path(d) / "a.tsv", Path(d) / "b.tsv"
+            first.write_text("url\n" + "http://a.test/1\n" * 100, encoding="utf-8")
+            second.write_text("url\tstate\nhttp://a.test/1\talive\n", encoding="utf-8")
+            size = monitor.pack_bytes(first, second)
+            self.assertEqual(size, sum(len(gzip.compress(path.read_bytes(), 9, mtime=0)) for path in (first, second)))
+            self.assertGreater(size, 0)
+
+    def test_write_pack_writes_the_four_aggregates(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            (repo / "pool").mkdir()
+            (repo / "pool" / "streams.tsv").write_text(
+                "\t".join(build_pool.POOL_COLUMNS) + "\n" + "\t".join(
+                    {"url": "http://a.test/1", "reason": "iptv-org-url", "channel": "CNN.us", "country": "US",
+                     "name": "CNN", "kind": "stream", "seen_in": "iptv-org", "source_page": "https://iptv-org.github.io/",
+                     **{c: "-" for c in build_pool.POOL_COLUMNS}}.get(c, "-") for c in build_pool.POOL_COLUMNS) + "\n",
+                encoding="utf-8")
+            (repo / "monitor").mkdir()
+            (repo / monitor.STATE_FILE).write_text(
+                "url\tstate\tsince\tclass\tslots\nhttp://a.test/1\talive\t2026-12-07\tok\t11111111\n",
+                encoding="utf-8")
+            rows = {row.url: row for row in (self.row("http://a.test/1", channel="CNN.us", country="US"),)}
+            state = {"http://a.test/1": self.rec("alive")}
+            figures = monitor.write_pack(repo, rows, state)
+            self.assertEqual(json.loads((repo / monitor.PACK_FILE).read_text(encoding="utf-8")), figures)
+            self.assertEqual((figures["version"], figures["channels"], figures["countries"]), (1, 1, 1))
+            self.assertGreater(figures["bytes"], 0)
+            private = Path(d) / "private"
+            private.mkdir()
+            (private / "pool").mkdir()
+            (private / "pool" / "private.tsv").write_text("url\n", encoding="utf-8")
+            self.assertEqual(monitor.write_pack(private, {}, {}), {})  # the private repo publishes no pack
+
+
 class FilesTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

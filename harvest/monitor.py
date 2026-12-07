@@ -29,17 +29,21 @@ in URL-hash order from the cursor (ring), within a time budget (sweep).
 """
 import argparse
 import contextlib
+import gzip
 import hashlib
 import http.client
+import io
 import json
 import os
 import queue
 import random
 import re
 import resource
+import shutil
 import socket
 import ssl
 import sys
+import unicodedata
 import threading
 import time
 import urllib.error
@@ -48,7 +52,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from itertools import count
 from pathlib import Path
@@ -128,6 +132,9 @@ class Row:
     us: bool  # its country cell names US (the FAST sample)
     service: str | None  # FAST index rows: the service and the provider id
     pid: str | None
+    channel: str = ""  # the pool row's channel cell: the pack's channel key when set
+    name: str = "-"
+    country: str = "-"
 
 
 @dataclass(frozen=True)
@@ -197,7 +204,8 @@ def scoped(row: dict[str, str]) -> Row | None:
     fast = host in FAST_HOSTS and service in FAST_SERVICES  # i.mjh.nz/.r/ slugs are "mjh:": probed in the ring
     return Row(url=url, host=host, key=ring_key(url), headers=_headers(row["headers"]),
                not247="not 24/7" in row["notes"].lower(), us="US" in re.split(r"[;,\s]+", row["country"].upper()),
-               service=service if fast else None, pid=pid if fast else None)
+               service=service if fast else None, pid=pid if fast else None,
+               channel=row["channel"].strip(), name=row["name"], country=row["country"])
 
 
 def load_rows(paths: Iterable[Path]) -> dict[str, Row]:
@@ -840,6 +848,74 @@ def _replace(path: Path, text: str) -> None:
     os.replace(temporary, path)
 
 
+PACK_FILE = Path("monitor") / "pack.json"
+PACK_VERSION = 1
+PACK_STATES = ("alive", "suspect", "blocked")  # D22: what the app keeps
+QUALITY = frozenset(("hd", "fhd", "uhd", "sd", "4k", "8k", "1080p", "720p", "576p", "480p"))
+BRACKETS = (("[", "]"), ("(", ")"), ("{", "}"))
+
+
+def pack_name(name: str) -> str:
+    """The app's ChannelIdentity.normalizeName in the words that matter for a count: NFKC, lowercased, bracket spans
+    dropped, &/+ read as words, runs of letters/digits/underscore kept, quality tokens dropped."""
+    text = unicodedata.normalize("NFKC", name or "").lower()
+    for opening, closing in BRACKETS:
+        while (start := text.find(opening)) >= 0 and (end := text.find(closing, start + 1)) >= 0:
+            text = text[:start] + text[end + 1:]
+    text = text.replace("&", " and ").replace("+", " plus ")
+    return "".join(word for word in re.findall(r"\w+", text) if word not in QUALITY)
+
+
+def pack_key(row: Row) -> str | None:
+    """The app's ChannelPack.channelKey: the channel cell, else the normalized name and the country; None when neither
+    gives one (Spec 73 D9's figures count the same keys the app does)."""
+    if row.channel not in ("", "-"):
+        return f"pack#ch:{row.channel.lower()}"
+    name = pack_name(row.name)
+    return f"pack#nc:{name}|{pack_country(row.country)}" if name else None
+
+
+def pack_country(country: str) -> str:
+    """Two lower-case letters, UK folded to GB (Spec 60's figures); anything else is no country."""
+    value = country.strip().lower()
+    if value == "uk":
+        return "gb"
+    return value if len(value) == 2 and value.isalpha() else ""
+
+
+def pack_figures(rows: dict[str, Row], state: dict[str, Record]) -> dict[str, int]:
+    """`monitor/pack.json`'s figures (Spec 73 D9, item 60/S2a): the pack after the no-state (73/D8), drm (73/D7) and
+    YouTube (60/D7, already out of scope) filters, counted by the app's channel key; no URL, no name, no row."""
+    kept = [rows[url] for url, record in state.items()
+            if record.state in PACK_STATES and record.cls != "drm" and url in rows]
+    keys = {key for key in (pack_key(row) for row in kept) if key}
+    countries = {pack_country(row.country) for row in kept} - {""}
+    return {"version": PACK_VERSION, "channels": len(keys), "countries": len(countries)}
+
+
+def pack_bytes(*paths: Path) -> int:
+    """The download's gzip size: both published files, compressed at level 9 with a fixed mtime so the figure is stable."""
+    total = 0
+    for path in paths:
+        with path.open("rb") as source:
+            buffer = io.BytesIO()
+            with gzip.GzipFile(fileobj=buffer, mode="wb", compresslevel=9, mtime=0) as sink:
+                shutil.copyfileobj(source, sink)
+            total += buffer.tell()
+    return total
+
+
+def write_pack(repo: Path, rows: dict[str, Row], state: dict[str, Record]) -> dict[str, int]:
+    """Writes monitor/pack.json in the same run as state.tsv (item 60/S2a): four aggregates, nothing else."""
+    files = build_pool.pool_files(repo, repo)
+    if not files["public"].exists():  # the private repo publishes no pack (item 60/S2a is the public one)
+        return {}
+    figures = pack_figures(rows, state)
+    figures["bytes"] = pack_bytes(files["public"], repo / STATE_FILE)
+    _replace(repo / PACK_FILE, json.dumps(figures, sort_keys=True) + "\n")
+    return figures
+
+
 def write_state(repo: Path, state: dict[str, Record], cursor: str | None, rows: dict[str, Row], today: date) -> None:
     """Checks everything, then writes state.tsv (sorted by URL) and the cursor."""
     check(state, rows, today)
@@ -870,6 +946,7 @@ class Report:
     errors: Counter
     lookups: Counter  # host lookups by outcome (Resolver.outcomes)
     seconds: float
+    pack: dict[str, int] = field(default_factory=dict)  # monitor/pack.json's figures (item 60/S2a)
 
 
 def run(repo: Path, now: datetime, stop_at: float, prober: Prober, workers: int = WORKERS,
@@ -892,7 +969,8 @@ def run(repo: Path, now: datetime, stop_at: float, prober: Prober, workers: int 
     taken = max(0, done.taken - len(head))  # ring rows taken: sweep takes rows in order, head first
     new_state = advance(state, results, rows, now)
     write_state(repo, new_state, due[taken - 1].key if taken else cursor, rows, now.astimezone(timezone.utc).date())
-    return Report(rows=len(rows), fast=len(fast_rows), gone_due=len(gone), due=len(due), taken=taken,
+    pack = write_pack(repo, rows, new_state)
+    return Report(pack=pack, rows=len(rows), fast=len(fast_rows), gone_due=len(gone), due=len(due), taken=taken,
                   sampled=len(samples), sample_classes=sample_counts(samples, done.results),
                   indexes={s: ("used" if s in indexes else "not used") for s in FAST_SERVICES},
                   results=Counter(results.values()), states=Counter(r.state for r in new_state.values()),
@@ -921,6 +999,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"FAST sample classes {report.sample_classes}")
     print(f"results {dict(report.results)}; states {dict(report.states)}; rows changed {report.changed}"
           + (f"; probe errors {dict(report.errors)}" if report.errors else ""))
+    if report.pack:
+        print(f"pack {report.pack}")
     usage = resource.getrusage(resource.RUSAGE_SELF)  # the runner's fit (Spec 71 D6): CPU against wall time
     print(f"lookups {dict(report.lookups)}; CPU {usage.ru_utime + usage.ru_stime:.1f} s; "
           f"max RSS {usage.ru_maxrss // 1024} MB")

@@ -51,6 +51,8 @@ class CommitStateTest(unittest.TestCase):
         (self.runner / "monitor").mkdir(exist_ok=True)
         (self.runner / "monitor" / "state.tsv").write_text(state)
         (self.runner / "monitor" / "cursor").write_text(cursor)
+        (self.runner / "monitor" / "pack.json").write_text(
+            '{"bytes": 1, "channels": 1, "countries": 1, "version": 1}\n')
         return self.commit()
 
     def commit(self) -> subprocess.CompletedProcess:
@@ -74,7 +76,7 @@ class CommitStateTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.git(self.remote, "rev-parse", "main~1"), self.start)
         self.assertEqual(self.git(self.remote, "show", "--name-only", "--format=%an", "main").split("\n"),
-                         ["github-actions[bot]", "", "monitor/cursor", "monitor/state.tsv"])
+                         ["github-actions[bot]", "", "monitor/cursor", "monitor/pack.json", "monitor/state.tsv"])
 
     def test_a_rejected_push_rebases_onto_a_commit_outside_the_pool(self):
         self.change("README.md", "channels, edited during the run\n")

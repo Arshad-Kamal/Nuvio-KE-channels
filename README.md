@@ -17,6 +17,11 @@ string (`?...`), `;` parameters or a Kodi `|` suffix is published only when iptv
   channel (an iptv-org channel id, or `<service>:<id>` for a FAST channel iptv-org lacks); `headers` is a JSON object
   of the Referer / User-Agent / Origin a stream needs (research notes that are not such headers stay in `notes`). Built by
   `python3 harvest/build_pool.py <this repo> <private repo>`.
+- `monitor/pack.json`: the pack's figures before any download, four aggregates only (Spec 73 D9, item 60/S2a):
+  `version` (1), `channels` (distinct channel keys, the same key the app uses), `countries` (distinct countries, UK folded
+  to GB) and `bytes` (the gzip size of `pool/streams.tsv` and `monitor/state.tsv`). Written by `harvest/monitor.py` in the
+  same run as `monitor/state.tsv`, over the rows the app keeps: alive, suspect or blocked, without class `drm`, without
+  YouTube and without rows that have no state.
 - `harvest/`: the scripts that build the candidate pool. Tests: `python3 -m unittest discover -s harvest`.
 - `harvest/reviewed-hosts.txt`: hosts reviewed for publication.
 - `monitor/state.tsv`: what the monitor (`harvest/monitor.py`, run twice a day by `.github/workflows/monitor.yml` on a

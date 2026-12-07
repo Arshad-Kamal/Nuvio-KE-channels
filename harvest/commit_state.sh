@@ -24,7 +24,7 @@ GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME
 GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
 export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
-for file in monitor/state.tsv monitor/cursor; do
+for file in monitor/state.tsv monitor/cursor monitor/pack.json; do
   if [ -e "$file" ]; then git add -- "$file"; fi
 done
 if git diff --cached --quiet; then
