@@ -926,7 +926,7 @@ class BuildPoolTest(unittest.TestCase):
             research(SOURCE, bucket="public", reason="reviewed-host"),
             research("https://gone.example/list.m3u"), research("https://iptv-org.github.io/iptv/index.m3u")))
         self.assertEqual(code, 0)
-        self.assertEqual(sorted(written), ["drm.tsv", "nsfw.tsv", "private.tsv", "pulls.tsv", "streams.tsv"])
+        self.assertEqual(sorted(written), ["nsfw.tsv", "private.tsv", "pulls.tsv", "streams.tsv"])  # no DRM row: no record
         public = {line.split("\t")[1]: dict(zip(OUT_COLUMNS + ["channel"], line.split("\t")))
                   for line in written["streams.tsv"].splitlines()[1:]}
         self.assertEqual(public["https://iptv.example/a.m3u8"]["seen_in"], "iptv-org,lists:1")
@@ -956,7 +956,7 @@ class BuildPoolTest(unittest.TestCase):
         remote = self.remote()
         remote[SOURCE] = body.encode()
         code, written = self.run_main(remote, self.seeds(research(SOURCE, reason="listed:bplaytv/")))
-        self.assertEqual((code, sorted(written)), (1, ["drm.tsv"]))  # refused after the record's write
+        self.assertEqual((code, sorted(written)), (1, []))  # refused before any write; the union was empty
         self.assertEqual(self.buckets(self.seeds(research(SOURCE, bucket="public", reason="reviewed-host")), body)
                          ["https://iptv.example/live/x.m3u8"], "streams.tsv")
 
@@ -1043,12 +1043,20 @@ class BuildPoolTest(unittest.TestCase):
         # Spec 60 D23: the record is written before any fetch, so a failed source cannot lose a move
         remote = self.remote()
         del remote[lists.FAST_INDEXES["roku"][0]]
-        drm = [("https://iptv.example/enc/index.mpd", "alive", "2026-12-07", "drm", "11111111")]
-        code, written = self.run_main(remote, self.seeds(), public_state=drm)
-        self.assertEqual((code, sorted(written)), (1, ["drm.tsv"]))
+        with tempfile.TemporaryDirectory() as d:
+            pool = Path(d) / "priv" / "pool" / "private.tsv"
+            pool.parent.mkdir(parents=True)
+            values = dict.fromkeys(build_pool.POOL_COLUMNS, "-")
+            values.update(name="Enc", url="https://iptv.example/enc/index.mpd", reason="drm", seen_in="research")
+            pool.write_text("\t".join(build_pool.POOL_COLUMNS) + "\n"
+                            + "\t".join(values[c] for c in build_pool.POOL_COLUMNS) + "\n", encoding="utf-8")
+            code, written = self.run_main(remote, self.seeds(), where=d)
+        self.assertEqual(code, 1)
+        self.assertIn("drm.tsv", written)  # the record survives the failure
+        self.assertNotIn("streams.tsv", written)
         self.assertIn("https://iptv.example/enc/index.mpd", self.rows(written, "drm.tsv"))
         code, written = self.run_main(self.remote(streams={"not": "a list"}), self.seeds())
-        self.assertEqual((code, sorted(written)), (1, ["drm.tsv"]))
+        self.assertEqual((code, written), (1, {}))  # an empty union writes no record at all
 
     def test_swapped_repos_and_a_private_dir_inside_the_public_checkout_are_refused(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1067,7 +1075,7 @@ class BuildPoolTest(unittest.TestCase):
             code, written = self.run_main(remote, self.seeds(), ips=ips)
             self.assertEqual(code, 1)
             self.assertNotIn("streams.tsv", written)
-            self.assertIn("drm.tsv", written)
+            self.assertIn("private.tsv", written)  # the private outputs precede the gate
 
     def test_a_row_the_public_monitor_classes_drm_leaves_the_public_pool(self):
         # Spec 60 D23: the class half reads both histories; the public one names the rows this run must move.
@@ -1165,6 +1173,12 @@ class BuildPoolTest(unittest.TestCase):
             self.assertEqual(build_pool.recorded_drm(Path(d) / "drm.tsv", pool), {"https://a.example/drm.mpd"})
             (Path(d) / "drm.tsv").write_text("url\nhttps://a.example/kept.mpd\n", encoding="utf-8")
             self.assertEqual(build_pool.recorded_drm(Path(d) / "drm.tsv", pool), {"https://a.example/kept.mpd"})
+            # a header-only record is honoured, not re-seeded: deleting the last line is an undo
+            (Path(d) / "drm.tsv").write_text("url\n", encoding="utf-8")
+            self.assertEqual(build_pool.recorded_drm(Path(d) / "drm.tsv", pool), set())
+            (Path(d) / "unreadable.tsv").write_bytes(b"url\n\xff\xfe\n")
+            with self.assertRaises(build_pool.Refused):
+                build_pool.recorded_drm(Path(d) / "unreadable.tsv", pool)
             bad = Path(d) / "bad-pool.tsv"
             bad.write_text("name\turl\nA\thttps://a.example/a.m3u8\n", encoding="utf-8")  # no reason column
             with self.assertRaises(build_pool.Refused):  # a damaged pool must not seed an empty record

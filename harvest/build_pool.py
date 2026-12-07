@@ -140,9 +140,9 @@ def _seeded(pool: Path) -> set[str]:
 def recorded_drm(path: Path, pool: Path) -> set[str]:
     """The URLs an earlier run recorded as DRM evidence, from the private repo's pool/drm.tsv (Spec 60 D23). Unlike the
     pool, this file is never rebuilt from the sources, so a row stays recorded after a later probe class, a source that
-    drops it, or an nsfw or other private verdict. A missing or header-only record is seeded from the pool's own
-    `reason drm` rows, so a recreated repo reproduces it without a hand step; deleting a line removes it once no monitor
-    history still classes that URL drm."""
+    drops it, or an nsfw or other private verdict. A missing record is seeded once from the pool's own `reason drm`
+    rows, so a recreated repo reproduces it without a hand step; once the file exists it alone is authoritative, so
+    deleting a line removes a wrong move once no monitor history still classes that URL drm."""
     if not path.exists():
         return _seeded(pool)
     try:
@@ -157,7 +157,7 @@ def recorded_drm(path: Path, pool: Path) -> set[str]:
         if "\t" in line:
             raise Refused(f"refused: {path} holds a malformed line")
         found.add(line)
-    return found or _seeded(pool)  # a header-only record carries no information
+    return found  # a header-only record is honoured: that is what makes deleting the last line an undo
 
 
 def move_drm(rows: Iterable[dict], drm: set[str]) -> int:
@@ -303,8 +303,10 @@ def main() -> int:
     except Refused as error:
         print(error, file=sys.stderr)
         return 1
-    # before any fetch and any later refusal: the union is the whole record, so no exit can lose a move
-    write_all({files["drm"]: tsv([{"url": url} for url in sorted(drm)], ["url"])})
+    # before any fetch and any later refusal: the union is the whole record, so no exit can lose a move. An empty
+    # union writes nothing: a fresh repo must not create the empty file that would block the seed on its next run.
+    if drm:
+        write_all({files["drm"]: tsv([{"url": url} for url in sorted(drm)], ["url"])})
     try:
         required = fetch_required()
         streams = json.loads(required[lists.IPTV_ORG_STREAMS])
