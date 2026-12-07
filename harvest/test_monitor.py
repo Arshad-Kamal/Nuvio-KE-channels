@@ -630,7 +630,7 @@ class PackTest(unittest.TestCase):
     def row(self, url, **cells):
         return monitor.scoped({**{c: "-" for c in build_pool.POOL_COLUMNS}, "url": url, "reason": "iptv-org-url",
                                "seen_in": "iptv-org", "kind": "stream", "source_page": "https://iptv-org.github.io/",
-                               **cells})
+                               "name": "Channel", **cells})
 
     def rec(self, state, cls="ok"):
         return monitor.Record(state, date(2026, 12, 7), cls, "11111111")
@@ -645,22 +645,22 @@ class PackTest(unittest.TestCase):
     def test_the_channel_key_is_the_apps(self):
         self.assertEqual(monitor.pack_key(self.row("http://a.test/1", channel="CNN.us@East")), "pack#ch:cnn.us@east")
         self.assertEqual(monitor.pack_key(self.row("http://a.test/2", name="BBC One HD", country="UK")),
-                         "pack#nc:bbcone|gb")
+                         "pack#nc:bbcone|uk")
         self.assertIsNone(monitor.pack_key(self.row("http://a.test/3", name="()", country="US")))  # no key at all
-        self.assertEqual(monitor.pack_country("UK"), "gb")
+        self.assertEqual(monitor.pack_country("GB"), "uk")
         self.assertEqual(monitor.pack_country("-"), "")
         self.assertEqual(monitor.pack_country("USA"), "")
 
     def test_the_figures_keep_alive_suspect_blocked_without_drm(self):
-        rows = {url: self.row(url, channel=channel, country=country) for url, channel, country in
-                [("http://a.test/1", "CNN.us", "US"), ("http://a.test/2", "CNN.us", "US"),  # one channel, one country
-                 ("http://a.test/3", "", "UK"), ("http://a.test/4", "BBC.uk", "UK"),
-                 ("http://a.test/5", "DRM.us", "US"), ("http://a.test/6", "Gone.us", "US")]}
+        rows = {url: self.row(url, channel=channel, country=country, name=name) for url, channel, country, name in
+                [("http://a.test/1", "CNN.us", "US", "CNN"), ("http://a.test/2", "CNN.us", "US", "CNN"),  # one channel
+                 ("http://a.test/3", "", "GB", "ITV"), ("http://a.test/4", "BBC.uk", "UK", "BBC One"),
+                 ("http://a.test/5", "DRM.us", "US", "DRM"), ("http://a.test/6", "Gone.us", "US", "Gone")]}
         state = {"http://a.test/1": self.rec("alive"), "http://a.test/2": self.rec("suspect"),
                  "http://a.test/3": self.rec("blocked"), "http://a.test/4": self.rec("down"),
                  "http://a.test/5": self.rec("alive", "drm"), "http://a.test/6": self.rec("gone")}
-        # /3 has no channel cell and no name: no key, so it adds a country but no channel
-        self.assertEqual(monitor.pack_figures(rows, state), {"version": 1, "channels": 1, "countries": 2})
+        # /3 has no channel cell: its key is name + country (gb folds to uk), so it adds a channel and a country
+        self.assertEqual(monitor.pack_figures(rows, state), {"version": 1, "channels": 2, "countries": 2})
         self.assertEqual(monitor.pack_figures({}, {}), {"version": 1, "channels": 0, "countries": 0})
 
     def test_bytes_are_the_gzip_size_of_both_files(self):
@@ -689,9 +689,12 @@ class PackTest(unittest.TestCase):
             rows = {row.url: row for row in (self.row("http://a.test/1", channel="CNN.us", country="US"),)}
             state = {"http://a.test/1": self.rec("alive")}
             figures = monitor.write_pack(repo, rows, state)
-            self.assertEqual(json.loads((repo / monitor.PACK_FILE).read_text(encoding="utf-8")), figures)
-            self.assertEqual((figures["version"], figures["channels"], figures["countries"]), (1, 1, 1))
-            self.assertGreater(figures["bytes"], 0)
+            written = json.loads((repo / monitor.PACK_FILE).read_text(encoding="utf-8"))
+            self.assertEqual({k: written[k] for k in ("version", "channels", "countries")},
+                             {"version": 1, "channels": 1, "countries": 1})
+            self.assertGreater(written["bytes"], 0)
+            self.assertEqual(written, figures)
+            self.assertEqual(monitor.write_pack(repo, {}, {}), {})  # no kept row: no file, the last valid one stands
             private = Path(d) / "private"
             private.mkdir()
             (private / "pool").mkdir()

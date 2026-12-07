@@ -851,7 +851,7 @@ def _replace(path: Path, text: str) -> None:
 PACK_FILE = Path("monitor") / "pack.json"
 PACK_VERSION = 1
 PACK_STATES = ("alive", "suspect", "blocked")  # D22: what the app keeps
-QUALITY = frozenset(("hd", "fhd", "uhd", "sd", "4k", "8k", "1080p", "720p", "576p", "480p"))
+QUALITY = frozenset(("hd", "fhd", "uhd", "sd", "4k", "8k", "1080p", "720p", "576p", "480p", "hevc", "h265", "360p"))
 BRACKETS = (("[", "]"), ("(", ")"), ("{", "}"))
 
 
@@ -876,10 +876,11 @@ def pack_key(row: Row) -> str | None:
 
 
 def pack_country(country: str) -> str:
-    """Two lower-case letters, UK folded to GB (Spec 60's figures); anything else is no country."""
+    """Two lower-case letters, GB folded to UK as the app folds it (ChannelPack.kt); anything else is no country. The
+    fold changes no count either way: uk and gb are one pair and the fold is a bijection on it."""
     value = country.strip().lower()
-    if value == "uk":
-        return "gb"
+    if value == "gb":
+        return "uk"
     return value if len(value) == 2 and value.isalpha() else ""
 
 
@@ -887,7 +888,8 @@ def pack_figures(rows: dict[str, Row], state: dict[str, Record]) -> dict[str, in
     """`monitor/pack.json`'s figures (Spec 73 D9, item 60/S2a): the pack after the no-state (73/D8), drm (73/D7) and
     YouTube (60/D7, already out of scope) filters, counted by the app's channel key; no URL, no name, no row."""
     kept = [rows[url] for url, record in state.items()
-            if record.state in PACK_STATES and record.cls != "drm" and url in rows]
+            if record.state in PACK_STATES and record.cls != "drm" and url in rows
+            and rows[url].name.strip() not in ("", "-")]  # the app drops a row with no name cell before keying it
     keys = {key for key in (pack_key(row) for row in kept) if key}
     countries = {pack_country(row.country) for row in kept} - {""}
     return {"version": PACK_VERSION, "channels": len(keys), "countries": len(countries)}
@@ -911,6 +913,8 @@ def write_pack(repo: Path, rows: dict[str, Row], state: dict[str, Record]) -> di
     if not files["public"].exists():  # the private repo publishes no pack (item 60/S2a is the public one)
         return {}
     figures = pack_figures(rows, state)
+    if not figures["channels"]:  # the app refuses channels 0 (ChannelPack.readSummary): keep the last valid file
+        return {}
     figures["bytes"] = pack_bytes(files["public"], repo / STATE_FILE)
     _replace(repo / PACK_FILE, json.dumps(figures, sort_keys=True) + "\n")
     return figures
