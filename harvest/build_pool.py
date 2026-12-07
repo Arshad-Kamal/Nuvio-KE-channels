@@ -74,17 +74,23 @@ def read_tsv(path: Path) -> list[dict[str, str]]:
     return [dict(zip(header, line.split("\t"))) for line in lines[1:] if line]
 
 
-def drm_urls(path: Path, required: bool) -> set[str]:
+def drm_urls(path: Path, pool: Path) -> set[str]:
     """The URLs a repo's monitor history classes drm (Spec 60 D23). The harvest reads both repos' histories: the public
-    one names the rows this run must move, the private one keeps them out once the private monitor has probed them.
-    `required` refuses the run when the file is absent: the private clone is a separate checkout, and its absence would
-    silently re-publish every row it names."""
+    one names the rows this run must move, the private one keeps them out after the public history forgets them. A repo
+    that has a pool but no history is half-cloned or broken and refuses the run (its absence would silently re-publish
+    every row it names); a repo with no pool yet has never been probed, so its empty history is the truth (first build)."""
     if not path.exists():
-        if not required:
+        if not pool.exists():
             return set()
-        raise Refused(f"refused: {path} is missing; the harvest reads the private monitor's class column so a row it "
-                      "classes drm cannot return to the public pool (Spec 60 D23). Pull the private clone and rerun.")
-    lines = path.read_text(encoding="utf-8").split("\n")
+        raise Refused(f"refused: {path} is missing while {pool} exists; the harvest reads the monitor's class column so "
+                      "a row it classes drm cannot return to the public pool (Spec 60 D23). Pull the clone, or let its "
+                      "monitor run once.")
+    try:
+        lines = path.read_text(encoding="utf-8").split("\n")
+    except (OSError, UnicodeError) as error:  # unreadable, or not UTF-8: fail closed with the same message
+        raise Refused(f"refused: {path} cannot be read ({type(error).__name__}); Spec 60 D23 needs its class column") \
+            from error
+    from monitor import CLASSES  # deferred: monitor imports this module
     header = lines[0].split("\t")
     if not {"url", "class"} <= set(header):
         raise Refused(f"refused: {path} is not the monitor's state file (no url and class columns)")
@@ -94,14 +100,27 @@ def drm_urls(path: Path, required: bool) -> set[str]:
         cells = line.split("\t")
         if len(cells) != len(header):
             raise Refused(f"refused: {path} holds a malformed row ({len(cells)} cells, {len(header)} columns)")
+        if cells[class_at] not in CLASSES:
+            raise Refused(f"refused: {path} holds a class outside the monitor's vocabulary ({cells[class_at]!r})")
         if cells[class_at] == DRM:
             found.add(cells[url_at])
     return found
 
 
+def recorded_drm(private: Path) -> set[str]:
+    """The URLs the last harvest wrote to the private pool with reason drm (Spec 60 D23). This is the durable record: the
+    monitor's class is only its latest probe (a later timeout, refusal or `ok` replaces it) and the public history drops a
+    URL once it leaves the public pool, so the private pool is where a move is kept. The run rewrites the file, so the
+    read costs nothing extra."""
+    path = pool_files(private, private)["private"]
+    if not path.exists():
+        return set()
+    return {row["url"] for row in read_tsv(path) if row.get("reason") == DRM}
+
+
 def move_drm(rows: Iterable[dict], drm: set[str]) -> int:
-    """Moves every public row the private monitor history classes drm into the private pool, reason drm (Spec 60 D23);
-    returns how many moved. A row already private keeps its own reason, an nsfw row stays nsfw."""
+    """Moves every public row the DRM evidence names into the private pool, reason drm (Spec 60 D23); returns how many
+    moved. A row already private keeps its own reason, an nsfw row stays nsfw."""
     moved = 0
     for row in rows:
         if row["_bucket"] == "public" and row["url"] in drm:
@@ -235,8 +254,9 @@ def main() -> int:
     parser.add_argument("private", type=private_repo)
     args = parser.parse_args()
     try:
-        drm = (drm_urls(args.private / STATE_FILE, required=True)
-               | drm_urls(args.public / STATE_FILE, required=False))  # before any fetch: no run without a history
+        drm = (drm_urls(args.private / STATE_FILE, pool_files(args.public, args.private)["private"])
+               | drm_urls(args.public / STATE_FILE, pool_files(args.public, args.private)["public"])
+               | recorded_drm(args.private))  # before any fetch: no run without a history
     except Refused as error:
         print(error, file=sys.stderr)
         return 1

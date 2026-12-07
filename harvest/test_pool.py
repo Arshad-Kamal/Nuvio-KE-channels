@@ -611,9 +611,12 @@ class PathTokenTest(unittest.TestCase):
 
     def test_drm_named_in_the_path_is_drm_even_when_iptv_org_lists_the_url(self):
         # Spec 60 D23 drops D16's exact-iptv-org exemption: 10 listed rows (6 alive) were public on 2026-12-07. The
-        # path is still judged on stream rows only, and only as a whole word ("licencia", "nondrm" stay public).
+        # path is judged on stream rows only; the negated spellings and a base64 segment stay public.
         for url in ("https://cdn.example.org/LA7D/DRM/HLS/Live.m3u8", "https://cdn.example.org/m6/cmaf_cenc00/d.mpd",
-                    "https://cdn.example.org/hisi_axn/playlist_cbcs.mpd"):
+                    "https://cdn.example.org/hisi_axn/playlist_cbcs.mpd",
+                    "https://cdn.example.org/LA7D%2FDRM%2FHLS/Live.m3u8",  # the percent-decoded path
+                    "https://livesct.vtvprime.vn/Live_DASHDRM1/VTV1_HD/manifest.mpd",  # glued, uppercase: a variant name
+                    "https://cdn.example.org/HLSDRM/index.m3u8"):
             self.assertEqual(verdict(copy(url), ALLOW), rules.Verdict("private", "drm"), url)
         listed = Allowlist(["https://cdn.example.org/drm/smil:tv.smil/index.m3u8"], parse_reviewed(""), vouches)
         self.assertEqual(verdict(copy("https://cdn.example.org/drm/smil:tv.smil/index.m3u8"), listed),
@@ -622,8 +625,11 @@ class PathTokenTest(unittest.TestCase):
                                  listed), rules.Verdict("public", "iptv-org-url"))  # a list's path describes contents
         for url in ("https://cdn.example.org/live_drm/index.mpd", "https://cdn.example.org/drm1/index.mpd"):
             self.assertEqual(verdict(copy(url), ALLOW), rules.Verdict("private", "drm"), url)
-        for url in ("https://cdn.example.org/live/licencia.m3u8", "https://cdn.example.org/nondrm/a.m3u8"):
-            self.assertEqual(verdict(copy(url), ALLOW).bucket, "public", url)  # "cenc", "drm" inside words
+        for url in ("https://cdn.example.org/live/licencia.m3u8", "https://cdn.example.org/nondrm/a.m3u8",
+                    "https://peotv.lk/ndrm/x/index.m3u8", "https://x.example/srktvhlswodrm/a.m3u8",
+                    "https://d74d877d.wurl.com/master/f36d25e7e52f1ba8d7e56eb859c636563214f541/Vml6aW9fQkJDRm9vZF9ITFM/"
+                    "playlist.m3u8"):  # "cenc"/"drm" inside words, a negation, and a base64 "DRm"
+            self.assertNotEqual(verdict(copy(url), ALLOW).reason, "drm", url)
 
     def test_kodi_drm_pairs_and_pipe_suffixes(self):
         rows = list(lists.parse_m3u("#EXTINF:-1,A\nhttps://a.example/a.mpd|drmScheme=clearkey&drmLicense=k:v\n",
@@ -854,10 +860,10 @@ class BuildPoolTest(unittest.TestCase):
     STATE_COLUMNS = ("url", "state", "since", "class", "slots")  # monitor/monitor.py writes these
 
     def run_main(self, remote: dict[str, bytes], seeds: dict[str, list[dict]], ips=(TEST_IP,), where=None, state=(),
-                 public_state=None):
+                 public_state=()):
         """Runs main with fetches answered from `remote`, in `where` (kept: a later run sees this one's outputs) or a
         fresh directory; `state` is the private monitor's history rows (None: no file at all), `public_state` the public
-        repo's (None: no file); returns (exit code, files written)."""
+        repo's; returns (exit code, files written)."""
         def fetch(url):
             if url not in remote:
                 raise lists.FetchError("HTTP Error 404: Not Found")
@@ -1075,36 +1081,77 @@ class BuildPoolTest(unittest.TestCase):
         self.assertEqual([r["_bucket"] for r in rows], ["private", "nsfw", "private"])
         self.assertEqual([r["reason"] for r in rows], ["drm", "nsfw", "unreviewed-host"])
 
-    def test_the_private_history_keeps_a_moved_row_out_and_is_required(self):
-        # Spec 60 D23: once the private monitor has probed a moved row, only the private history names it, so the run
-        # reads that one too; its absence (a separate checkout) refuses the run.
+    def test_a_moved_row_stays_private_after_the_monitor_forgets_its_class(self):
+        # Spec 60 D23: the monitor's class is only its latest probe (a timeout, a refusal or an ok replaces it) and the
+        # public history drops the URL once it leaves the public pool, so the private pool's reason drm is the record.
         m3u = "#EXTINF:-1,Encrypted\nhttps://iptv.example/enc/index.mpd\n"
-        history = [("https://iptv.example/enc/index.mpd", "alive", "2026-12-07", "drm", "11111111")]
         seeds = self.seeds(research(SOURCE, bucket="public", reason="reviewed-host"))
-        code, written = self.run_main(self.remote(m3u=m3u), seeds, state=history)
+        drm = [("https://iptv.example/enc/index.mpd", "alive", "2026-12-07", "drm", "11111111")]
+        ok = [("https://iptv.example/enc/index.mpd", "alive", "2026-12-08", "ok", "11111111")]
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.run_main(self.remote(m3u=m3u), seeds, where=d, public_state=drm)[0], 0)
+            # the next harvest: both histories now say ok, and the pool must still keep the row out
+            code, written = self.run_main(self.remote(m3u=m3u), seeds, where=d, state=ok, public_state=ok)
         self.assertEqual(code, 0)
         self.assertNotIn("https://iptv.example/enc/index.mpd\n", written["streams.tsv"])
-        self.assertEqual(self.run_main(self.remote(), self.seeds(), state=None), (1, {}))
+        header = written["private.tsv"].splitlines()[0].split("\t")
+        private = {r["url"]: r for r in (dict(zip(header, line.split("\t")))
+                                          for line in written["private.tsv"].splitlines()[1:])}
+        self.assertEqual(private["https://iptv.example/enc/index.mpd"]["reason"], "drm")
 
-    def test_the_refusal_names_a_missing_or_malformed_history(self):
+    def test_a_fresh_repo_without_histories_bootstraps(self):
+        # Spec 60 D23: no pool yet means nothing has ever been probed, so an empty history is the truth (a recreated repo).
+        self.assertEqual(self.run_main(self.remote(), self.seeds(), state=None, public_state=None)[0], 0)
+
+    def test_a_missing_history_refuses_a_run_whose_repo_has_a_pool(self):
+        # Spec 60 D23: a half-cloned repo would silently re-publish every row its history names.
         with tempfile.TemporaryDirectory() as d:
+            code, before = self.run_main(self.remote(), self.seeds(), where=d)
+            self.assertEqual(code, 0)
+            private_state, public_state = Path(d) / "priv" / build_pool.STATE_FILE, Path(d) / "pub" / build_pool.STATE_FILE
+            saved = private_state.read_text(encoding="utf-8")
+            private_state.unlink()  # state=None keeps run_main from writing it back
+            code, after = self.run_main(self.remote(), self.seeds(), where=d, state=None)
+            self.assertEqual((code, after), (1, before))  # refused, nothing written
+            private_state.write_text(saved, encoding="utf-8")
+            public_state.unlink()
+            self.assertEqual(self.run_main(self.remote(), self.seeds(), where=d, public_state=None)[0], 1)
+
+    def test_the_monitor_vocabulary_is_pinned(self):
+        # the constants live here because monitor imports build_pool; these pins make a rename fail loudly
+        import monitor
+        self.assertEqual(build_pool.STATE_FILE, monitor.STATE_FILE)
+        self.assertIn(build_pool.DRM, monitor.CLASSES)
+
+    def test_the_refusal_names_the_problem(self):
+        with tempfile.TemporaryDirectory() as d:
+            pool = Path(d) / "pool" / "streams.tsv"
+            path = Path(d) / build_pool.STATE_FILE
+            self.assertEqual(build_pool.drm_urls(path, pool), set())  # no pool yet: the bootstrap
+            pool.parent.mkdir()
+            pool.write_text("url\n", encoding="utf-8")
             with self.assertRaises(build_pool.Refused) as caught:
-                build_pool.drm_urls(Path(d) / build_pool.STATE_FILE, required=True)
+                build_pool.drm_urls(path, pool)
             self.assertIn("monitor/state.tsv", str(caught.exception))
             self.assertIn("Spec 60 D23", str(caught.exception))
-            self.assertEqual(build_pool.drm_urls(Path(d) / build_pool.STATE_FILE, required=False), set())  # optional
-            path = Path(d) / "monitor" / "state.tsv"
             path.parent.mkdir()
+            path.write_bytes(b"url\tstate\n\xff\xfe\n")  # not UTF-8
+            with self.assertRaises(build_pool.Refused):
+                build_pool.drm_urls(path, pool)
             path.write_text("url\tstate\nhttps://a.example/a.m3u8\talive\n", encoding="utf-8")
             with self.assertRaises(build_pool.Refused):  # no class column
-                build_pool.drm_urls(path, required=False)
+                build_pool.drm_urls(path, pool)
             path.write_text("url\tstate\tsince\tclass\tslots\nhttps://a.example/a.m3u8\talive\t2026-12-07\tdrm\n",
                             encoding="utf-8")
             with self.assertRaises(build_pool.Refused):  # a malformed row
-                build_pool.drm_urls(path, required=False)
+                build_pool.drm_urls(path, pool)
+            path.write_text("url\tstate\tsince\tclass\tslots\nhttps://a.example/a.m3u8\talive\t2026-12-07\tDRM\t1111\n",
+                            encoding="utf-8")
+            with self.assertRaises(build_pool.Refused):  # a class outside the monitor's vocabulary
+                build_pool.drm_urls(path, pool)
             path.write_text("url\tstate\tsince\tclass\tslots\nhttps://a.example/a.m3u8\talive\t2026-12-07\tdrm\t1111\n",
                             encoding="utf-8")
-            self.assertEqual(build_pool.drm_urls(path, required=False), {"https://a.example/a.m3u8"})
+            self.assertEqual(build_pool.drm_urls(path, pool), {"https://a.example/a.m3u8"})
 
 
 class ListedUncoveredTest(unittest.TestCase):
